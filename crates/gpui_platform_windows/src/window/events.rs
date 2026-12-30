@@ -36,6 +36,18 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+pub(super) fn wheel_modifiers(base: Modifiers, wparam: WPARAM) -> Modifiers {
+    // Non-Precision touchpad drivers and remote desktop clients can synthesize
+    // `Ctrl+wheel` or `Shift+wheel` messages with `MK_CONTROL`/`MK_SHIFT` in
+    // `LOWORD(wParam)` without updating `GetKeyState`.
+    let key_state = MODIFIERKEYS_FLAGS(u32::from(wparam.loword()));
+    Modifiers {
+        control: base.control || key_state.contains(MK_CONTROL),
+        shift: base.shift || key_state.contains(MK_SHIFT),
+        ..base
+    }
+}
+
 pub(super) fn wheel_scroll_delta(
     shift: bool,
     wheel_notches: f32,
@@ -681,7 +693,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let modifiers = current_modifiers();
+        let modifiers = wheel_modifiers(current_modifiers(), wparam);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -745,7 +757,7 @@ impl WindowsWindowInner {
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
             delta,
-            modifiers: current_modifiers(),
+            modifiers: wheel_modifiers(current_modifiers(), wparam),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });

@@ -210,6 +210,109 @@ fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
 }
 
 #[test]
+fn wheel_modifiers_merges_wparam_control_and_shift() {
+    use crate::window::events::wheel_modifiers;
+    use gpui::Modifiers;
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+
+    let ctrl_wheel = WPARAM((120_i16 as u16 as usize) << 16 | MK_CONTROL.0 as usize);
+    let merged = wheel_modifiers(Modifiers::default(), ctrl_wheel);
+    assert!(merged.control);
+    assert!(!merged.shift);
+
+    let shift_ctrl_down =
+        WPARAM(((-120_i16) as u16 as usize) << 16 | (MK_CONTROL.0 | MK_SHIFT.0) as usize);
+    let merged = wheel_modifiers(Modifiers::default(), shift_ctrl_down);
+    assert!(merged.control);
+    assert!(merged.shift);
+
+    let existing = Modifiers {
+        control: true,
+        alt: true,
+        platform: true,
+        function: true,
+        ..Modifiers::default()
+    };
+    let plain_wheel = WPARAM(((-120_i16) as u16 as usize) << 16);
+    let merged = wheel_modifiers(existing, plain_wheel);
+    assert_eq!(merged, existing);
+}
+
+#[test]
+fn wheel_messages_report_synthetic_wparam_modifiers() -> anyhow::Result<()> {
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+
+    let (ctrl_event, shift_event, hwheel_event) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let received = Rc::new(Cell::new(None));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let received = received.clone();
+            move |input| {
+                if let PlatformInput::Scroll(event) = input {
+                    received.set(Some((event.modifiers, event.delta)));
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        let wheel_wparam =
+            |steps: i16, flags: u32| WPARAM(((steps as u16 as usize) << 16) | flags as usize);
+        // SAFETY: The messages carry no pointers and target this live HWND.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(wheel_wparam(120, MK_CONTROL.0)),
+                Some(LPARAM(0)),
+            );
+        }
+        let ctrl_event = received.take();
+        // SAFETY: Same as above.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(wheel_wparam(120, MK_SHIFT.0)),
+                Some(LPARAM(0)),
+            );
+        }
+        let shift_event = received.take();
+        // SAFETY: Same as above.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEHWHEEL,
+                Some(wheel_wparam(120, MK_CONTROL.0)),
+                Some(LPARAM(0)),
+            );
+        }
+        let hwheel_event = received.take();
+        (ctrl_event, shift_event, hwheel_event)
+    })?;
+
+    let (ctrl_mods, _) = ctrl_event.expect("expected WM_MOUSEWHEEL scroll event");
+    assert!(ctrl_mods.control, "expected MK_CONTROL in WM_MOUSEWHEEL");
+
+    let (shift_mods, shift_delta) = shift_event.expect("expected Shift WM_MOUSEWHEEL scroll event");
+    assert!(shift_mods.shift, "expected MK_SHIFT in WM_MOUSEWHEEL");
+    let horizontal_delta = match shift_delta {
+        ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => delta.x,
+        ScrollDelta::Pixels(delta) => delta.x.as_f32(),
+    };
+    assert!(
+        horizontal_delta > 0.0,
+        "expected MK_SHIFT on WM_MOUSEWHEEL to scroll horizontally, got {shift_delta:?}"
+    );
+
+    let (hwheel_mods, _) = hwheel_event.expect("expected WM_MOUSEHWHEEL scroll event");
+    assert!(hwheel_mods.control, "expected MK_CONTROL in WM_MOUSEHWHEEL");
+    Ok(())
+}
+
+#[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(
