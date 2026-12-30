@@ -29,8 +29,8 @@ use crate::messages::{
 use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, MouseArea, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    A11yFocusState, CaptionButton, CaptionButtonPress, ModalLoopBits, MouseArea,
+    WindowsWindowInner, WindowsWindowState, is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
@@ -89,12 +89,46 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_SETFOCUS => {
+                self.state
+                    .a11y
+                    .sync_focus(|focus| focus.set_keyboard_focus(true));
+                None
+            }
+            WM_KILLFOCUS => {
+                self.state
+                    .a11y
+                    .sync_focus(|focus| focus.set_keyboard_focus(false));
+                None
+            }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE => {
+                self.state.a11y.sync_focus(A11yFocusState::enter_size_move);
+                self.handle_size_move_loop(handle, ModalLoopBits::SIZE_MOVE)
+            }
+            WM_ENTERMENULOOP => {
+                self.state.a11y.sync_focus(A11yFocusState::enter_menu_loop);
+                self.handle_size_move_loop(handle, ModalLoopBits::MENU)
+            }
+            WM_EXITSIZEMOVE => {
+                // SAFETY: `GetFocus` is safe to call on the window's UI thread.
+                let has_focus = unsafe { GetFocus() } == handle;
+                self.state
+                    .a11y
+                    .sync_focus(|focus| focus.exit_size_move(has_focus));
+                self.handle_size_move_loop_exit(handle, ModalLoopBits::SIZE_MOVE)
+            }
+            WM_EXITMENULOOP => {
+                // SAFETY: `GetFocus` is safe to call on the window's UI thread.
+                let has_focus = unsafe { GetFocus() } == handle;
+                self.state
+                    .a11y
+                    .sync_focus(|focus| focus.exit_menu_loop(has_focus));
+                self.handle_size_move_loop_exit(handle, ModalLoopBits::MENU)
+            }
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
@@ -244,27 +278,35 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-        unsafe {
-            let ret = SetTimer(
-                Some(handle),
-                SIZE_MOVE_LOOP_TIMER_ID,
-                USER_TIMER_MINIMUM,
-                None,
-            );
-            if ret == 0 {
-                log::error!(
-                    "unable to create timer: {}",
-                    std::io::Error::last_os_error()
+    fn handle_size_move_loop(&self, handle: HWND, bit: u8) -> Option<isize> {
+        let (bits, start_timer) = ModalLoopBits::enter(self.state.modal_loop_bits.get(), bit);
+        self.state.modal_loop_bits.set(bits);
+        if start_timer {
+            unsafe {
+                let ret = SetTimer(
+                    Some(handle),
+                    SIZE_MOVE_LOOP_TIMER_ID,
+                    USER_TIMER_MINIMUM,
+                    None,
                 );
+                if ret == 0 {
+                    log::error!(
+                        "unable to create timer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
             }
         }
         None
     }
 
-    fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
-        unsafe {
-            KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+    fn handle_size_move_loop_exit(&self, handle: HWND, bit: u8) -> Option<isize> {
+        let (bits, stop_timer) = ModalLoopBits::exit(self.state.modal_loop_bits.get(), bit);
+        self.state.modal_loop_bits.set(bits);
+        if stop_timer {
+            unsafe {
+                KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+            }
         }
         None
     }
@@ -303,6 +345,7 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        self.state.a11y.close();
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.
@@ -947,7 +990,9 @@ impl WindowsWindowInner {
                 if !this.is_registered() {
                     return;
                 }
-                this.state.a11y.update_window_focus(activated);
+                this.state
+                    .a11y
+                    .sync_focus(|focus| focus.set_keyboard_focus(activated));
                 if this.is_registered()
                     && let Some(mut func) = this.state.callbacks.active_status_change.take()
                 {
@@ -973,17 +1018,21 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
-        let result = self.state.a11y.with_adapter(|a11y| {
+        let result = self.state.a11y.try_with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
             )
         })?;
+        if self.state.a11y.is_closed() {
+            return None;
+        }
         // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
         let lresult: accesskit_windows::LRESULT = result.into();
+        self.state.a11y.flush_pending();
         Some(lresult.0)
     }
 

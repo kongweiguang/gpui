@@ -6,6 +6,7 @@ mod registry;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -201,6 +202,7 @@ struct WindowsWindowState {
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     a11y: A11yState,
+    modal_loop_bits: Cell<u8>,
     mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
@@ -289,6 +291,7 @@ impl WindowsWindowState {
             hwnd,
             direct_manipulation,
             a11y: A11yState::default(),
+            modal_loop_bits: Cell::new(0),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
         })
@@ -514,7 +517,7 @@ impl WindowsWindowInner {
         let adapter = a11y.adapter.borrow_mut();
         gpui_util::defer(move || {
             drop(adapter);
-            a11y.flush_pending_focus();
+            a11y.flush_pending();
         })
     }
 
@@ -1650,7 +1653,8 @@ impl PlatformWindow for WindowsWindow {
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let action_handler = A11yActionHandler(callbacks.action);
-        let is_focused = unsafe { GetForegroundWindow() } == self.inner.hwnd;
+        // SAFETY: `GetFocus` is always safe to call on the window's UI thread.
+        let is_focused = unsafe { GetFocus() } == self.inner.hwnd;
 
         let adapter = accesskit_windows::Adapter::new(
             accesskit_windows::HWND(self.inner.hwnd.0),
@@ -1662,24 +1666,17 @@ impl PlatformWindow for WindowsWindow {
             callback: callbacks.activation,
         };
 
-        *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
-            adapter,
-            activation_handler,
-        });
+        self.state.a11y.init(
+            A11yAdapter {
+                adapter,
+                activation_handler,
+            },
+            is_focused,
+        );
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = self
-            .state
-            .a11y
-            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
-        // Release the adapter before raising events, because
-        // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
-        // which may send a nested `WM_GETOBJECT` back into this window
-        // procedure, re-entering `handle_wm_getobject` which also needs the adapter.
-        if let Some(events) = events {
-            events.raise();
-        }
+        self.state.a11y.update_tree(tree_update);
     }
 
     fn a11y_update_window_bounds(&self) {
@@ -1687,38 +1684,195 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
-#[derive(Default)]
-struct A11yState {
-    adapter: RefCell<Option<A11yAdapter>>,
-    pending_focus: Cell<Option<bool>>,
+/// Tracks effective accessibility focus across Win32 keyboard focus changes
+/// (`WM_SETFOCUS`/`WM_KILLFOCUS`) and modal menu or size/move loops.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct A11yFocusState {
+    pub(crate) has_keyboard_focus: bool,
+    pub(crate) in_menu_loop: bool,
+    pub(crate) in_size_move: bool,
+    pub(crate) last_reported: Option<bool>,
 }
 
-impl A11yState {
-    fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
-        let result = self.adapter.borrow_mut().as_mut().and_then(f);
-        self.flush_pending_focus();
-        result
-    }
-
-    fn flush_pending_focus(&self) {
-        if let Some(focused) = self.pending_focus.take() {
-            self.update_window_focus(focused);
+impl A11yFocusState {
+    pub(crate) fn new(initial_keyboard_focus: bool) -> Self {
+        Self {
+            has_keyboard_focus: initial_keyboard_focus,
+            in_menu_loop: false,
+            in_size_move: false,
+            last_reported: Some(initial_keyboard_focus),
         }
     }
 
-    fn update_window_focus(&self, focused: bool) {
-        // A nested message loop can run the activation task while AccessKit is still
-        // building the tree. The outer borrow will apply the latest focus on return.
-        let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
-            self.pending_focus.set(Some(focused));
-            return;
+    pub(crate) fn is_effectively_focused(&self) -> bool {
+        self.has_keyboard_focus && !self.in_menu_loop && !self.in_size_move
+    }
+
+    fn sync(&mut self) -> Option<bool> {
+        let effective = self.is_effectively_focused();
+        if self.last_reported == Some(effective) {
+            None
+        } else {
+            self.last_reported = Some(effective);
+            Some(effective)
+        }
+    }
+
+    pub(crate) fn set_keyboard_focus(&mut self, focused: bool) -> Option<bool> {
+        self.has_keyboard_focus = focused;
+        self.sync()
+    }
+
+    pub(crate) fn enter_menu_loop(&mut self) -> Option<bool> {
+        self.in_menu_loop = true;
+        self.sync()
+    }
+
+    pub(crate) fn exit_menu_loop(&mut self, has_focus: bool) -> Option<bool> {
+        self.in_menu_loop = false;
+        self.has_keyboard_focus = has_focus;
+        self.sync()
+    }
+
+    pub(crate) fn enter_size_move(&mut self) -> Option<bool> {
+        self.in_size_move = true;
+        self.sync()
+    }
+
+    pub(crate) fn exit_size_move(&mut self, has_focus: bool) -> Option<bool> {
+        self.in_size_move = false;
+        self.has_keyboard_focus = has_focus;
+        self.sync()
+    }
+}
+
+/// Bit flags tracking active Win32 modal loops (`WM_ENTERMENULOOP` and
+/// `WM_ENTERSIZEMOVE`) so overlapping loops share one repaint timer safely.
+pub(crate) struct ModalLoopBits;
+
+impl ModalLoopBits {
+    pub(crate) const MENU: u8 = 1;
+    pub(crate) const SIZE_MOVE: u8 = 2;
+
+    pub(crate) fn enter(bits: u8, bit: u8) -> (u8, bool) {
+        let next = bits | bit;
+        (next, bits == 0 && next != 0)
+    }
+
+    pub(crate) fn exit(bits: u8, bit: u8) -> (u8, bool) {
+        let next = bits & !bit;
+        (next, bits != 0 && next == 0)
+    }
+}
+
+#[derive(Default)]
+struct A11yState {
+    adapter: RefCell<Option<A11yAdapter>>,
+    focus: Cell<A11yFocusState>,
+    pending_focus_dirty: Cell<bool>,
+    pending_trees: RefCell<VecDeque<accesskit::TreeUpdate>>,
+    closed: Cell<bool>,
+}
+
+impl A11yState {
+    fn init(&self, a11y: A11yAdapter, is_focused: bool) {
+        self.closed.set(false);
+        self.focus.set(A11yFocusState::new(is_focused));
+        self.pending_focus_dirty.set(false);
+        self.pending_trees.borrow_mut().clear();
+        *self.adapter.borrow_mut() = Some(a11y);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    fn close(&self) {
+        self.closed.set(true);
+        self.pending_focus_dirty.set(false);
+        self.pending_trees.borrow_mut().clear();
+        if let Ok(mut adapter) = self.adapter.try_borrow_mut() {
+            let _ = adapter.take();
+        }
+    }
+
+    fn try_with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
+        if self.closed.get() {
+            return None;
+        }
+        let result = {
+            let mut adapter = self.adapter.try_borrow_mut().ok()?;
+            adapter.as_mut().and_then(f)
         };
-        let events = adapter
-            .as_mut()
-            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
-        drop(adapter);
-        if let Some(events) = events {
-            events.raise();
+        self.flush_pending();
+        result
+    }
+
+    fn sync_focus(&self, update: impl FnOnce(&mut A11yFocusState) -> Option<bool>) {
+        if self.closed.get() {
+            return;
+        }
+        let mut focus = self.focus.get();
+        let transition = update(&mut focus);
+        self.focus.set(focus);
+        if transition.is_some() {
+            self.pending_focus_dirty.set(true);
+            self.flush_pending();
+        }
+    }
+
+    fn update_tree(&self, tree_update: accesskit::TreeUpdate) {
+        if self.closed.get() {
+            return;
+        }
+        self.pending_trees.borrow_mut().push_back(tree_update);
+        self.flush_pending();
+    }
+
+    fn flush_pending(&self) {
+        loop {
+            if self.closed.get() {
+                self.pending_focus_dirty.set(false);
+                self.pending_trees.borrow_mut().clear();
+                if let Ok(mut adapter) = self.adapter.try_borrow_mut() {
+                    let _ = adapter.take();
+                }
+                return;
+            }
+
+            if self.pending_focus_dirty.get() {
+                let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+                    return;
+                };
+                self.pending_focus_dirty.set(false);
+                let focused = self.focus.get().is_effectively_focused();
+                let events = adapter
+                    .as_mut()
+                    .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+                drop(adapter);
+                if let Some(events) = events {
+                    events.raise();
+                }
+                continue;
+            }
+
+            let next_tree = self.pending_trees.borrow_mut().pop_front();
+            let Some(tree_update) = next_tree else {
+                return;
+            };
+            let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+                self.pending_trees.borrow_mut().push_front(tree_update);
+                return;
+            };
+            // Release the adapter before raising events, because `events.raise()`
+            // can re-enter the window procedure via a nested `WM_GETOBJECT`.
+            let events = adapter
+                .as_mut()
+                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update));
+            drop(adapter);
+            if let Some(events) = events {
+                events.raise();
+            }
         }
     }
 }
@@ -5418,5 +5572,104 @@ mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    #[test]
+    fn a11y_focus_transitions_and_idempotency() {
+        let mut state = super::A11yFocusState::new(false);
+        assert!(!state.is_effectively_focused());
+        assert_eq!(state.set_keyboard_focus(true), Some(true));
+        assert_eq!(state.set_keyboard_focus(true), None);
+        assert_eq!(state.set_keyboard_focus(false), Some(false));
+        assert_eq!(state.set_keyboard_focus(false), None);
+        assert_eq!(state.set_keyboard_focus(true), Some(true));
+    }
+
+    #[test]
+    fn a11y_focus_suspends_during_modal_loops_and_resumes_when_retained() {
+        let mut state = super::A11yFocusState::new(true);
+        assert_eq!(state.enter_menu_loop(), Some(false));
+        assert_eq!(state.enter_menu_loop(), None);
+        assert_eq!(state.exit_menu_loop(true), Some(true));
+        assert!(state.is_effectively_focused());
+
+        assert_eq!(state.enter_size_move(), Some(false));
+        assert_eq!(state.enter_size_move(), None);
+        assert_eq!(state.exit_size_move(false), None);
+        assert!(!state.is_effectively_focused());
+        assert!(!state.has_keyboard_focus);
+    }
+
+    #[test]
+    fn a11y_focus_handles_overlapping_modal_loops() {
+        let mut state = super::A11yFocusState::new(true);
+        assert_eq!(state.enter_menu_loop(), Some(false));
+        assert_eq!(state.enter_size_move(), None);
+        assert_eq!(state.exit_menu_loop(true), None);
+        assert!(!state.is_effectively_focused());
+        assert_eq!(state.exit_size_move(true), Some(true));
+        assert!(state.is_effectively_focused());
+
+        assert_eq!(state.enter_size_move(), Some(false));
+        assert_eq!(state.enter_menu_loop(), None);
+        assert_eq!(state.exit_size_move(true), None);
+        assert!(!state.is_effectively_focused());
+        assert_eq!(state.exit_menu_loop(true), Some(true));
+        assert!(state.is_effectively_focused());
+    }
+
+    #[test]
+    fn a11y_focus_suppresses_focus_gain_while_modal_loop_is_active() {
+        let mut state = super::A11yFocusState::new(false);
+        assert_eq!(state.enter_menu_loop(), None);
+        assert_eq!(state.set_keyboard_focus(true), None);
+        assert!(state.has_keyboard_focus);
+        assert!(!state.is_effectively_focused());
+        assert_eq!(state.exit_menu_loop(true), Some(true));
+        assert!(state.is_effectively_focused());
+    }
+
+    #[test]
+    fn modal_loop_bits_refcount_overlapping_loops() {
+        use super::ModalLoopBits;
+
+        let (bits, start) = ModalLoopBits::enter(0, ModalLoopBits::MENU);
+        assert_eq!(bits, ModalLoopBits::MENU);
+        assert!(start);
+
+        let (bits, start) = ModalLoopBits::enter(bits, ModalLoopBits::MENU);
+        assert_eq!(bits, ModalLoopBits::MENU);
+        assert!(!start);
+
+        let (bits, start) = ModalLoopBits::enter(bits, ModalLoopBits::SIZE_MOVE);
+        assert_eq!(bits, ModalLoopBits::MENU | ModalLoopBits::SIZE_MOVE);
+        assert!(!start);
+
+        let (bits, stop) = ModalLoopBits::exit(bits, ModalLoopBits::MENU);
+        assert_eq!(bits, ModalLoopBits::SIZE_MOVE);
+        assert!(!stop);
+
+        let (bits, stop) = ModalLoopBits::exit(bits, ModalLoopBits::SIZE_MOVE);
+        assert_eq!(bits, 0);
+        assert!(stop);
+
+        let (bits, stop) = ModalLoopBits::exit(0, ModalLoopBits::MENU);
+        assert_eq!(bits, 0);
+        assert!(!stop);
+    }
+
+    #[test]
+    fn a11y_try_with_adapter_returns_none_when_contended_and_flushes_pending_focus() {
+        let state = super::A11yState::default();
+        state.focus.set(super::A11yFocusState::new(false));
+        {
+            let _borrow = state.adapter.borrow_mut();
+            assert!(state.try_with_adapter(|_| Some(())).is_none());
+            state.sync_focus(|focus| focus.set_keyboard_focus(true));
+            assert!(state.pending_focus_dirty.get());
+        }
+        state.flush_pending();
+        assert!(!state.pending_focus_dirty.get());
+        assert!(state.focus.get().is_effectively_focused());
     }
 }

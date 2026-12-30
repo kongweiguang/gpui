@@ -1,0 +1,1 @@
+gpui_platform_windows: Sync accessibility focus across `WM_SETFOCUS`, `WM_KILLFOCUS`, and modal menu or size/move loops, guard reentrant `WM_GETOBJECT` borrows, and keep the modal-loop repaint timer active across overlapping loops.
