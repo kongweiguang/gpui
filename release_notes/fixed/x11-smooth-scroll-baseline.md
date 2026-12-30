@@ -1,0 +1,1 @@
+gpui_platform_linux: Seed missing X11 smooth-scroll valuator baselines from `XIQueryDevice` and fall back to `POINTER_EMULATED` scroll button events when no matching smooth-scroll motion was dispatched.

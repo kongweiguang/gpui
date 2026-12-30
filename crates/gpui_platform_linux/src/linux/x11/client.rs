@@ -15,7 +15,7 @@ use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -185,6 +185,13 @@ struct ScrollAxisState {
     scroll_value: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SmoothScrollMotion {
+    sourceid: xinput::DeviceId,
+    time: xproto::Timestamp,
+    delta: Point<f32>,
+}
+
 pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
@@ -241,6 +248,7 @@ pub(crate) struct X11ClientState {
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    recent_smooth_scroll_motions: VecDeque<SmoothScrollMotion>,
 
     pub(crate) supports_xinput_gestures: bool,
 
@@ -565,6 +573,7 @@ impl X11Connection {
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
+                recent_smooth_scroll_motions: VecDeque::new(),
 
                 supports_xinput_gestures,
 
@@ -1107,6 +1116,7 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
+                refresh_pointer_device_states_if_needed(&mut state);
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
@@ -1120,6 +1130,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                state.recent_smooth_scroll_motions.clear();
                 state.keyboard_focused_window = None;
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
@@ -1319,13 +1330,20 @@ impl X11Client {
                         }));
                     }
                     Some(ButtonOrScroll::Scroll(direction)) => {
-                        drop(state);
-                        // Emulated scroll button presses are sent simultaneously with smooth scrolling XinputMotion events.
-                        // Since handling those events does the scrolling, they are skipped here.
-                        if !event
+                        // Emulated scroll button presses accompany smooth scrolling XinputMotion
+                        // events. Fall back to the emulated button only when no matching nonzero
+                        // smooth motion was dispatched for this source and timestamp.
+                        let dispatch_emulated = !event
                             .flags
                             .contains(xinput::PointerEventFlags::POINTER_EMULATED)
-                        {
+                            || should_dispatch_emulated_scroll(
+                                &direction,
+                                event.sourceid,
+                                event.time,
+                                &state.recent_smooth_scroll_motions,
+                            );
+                        drop(state);
+                        if dispatch_emulated {
                             let scroll_delta = match direction {
                                 ScrollDirection::Up => Point::new(0.0, SCROLL_LINES),
                                 ScrollDirection::Down => Point::new(0.0, -SCROLL_LINES),
@@ -1414,6 +1432,16 @@ impl X11Client {
                 state = self.0.borrow_mut();
                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
                     let scroll_delta = get_scroll_delta_and_update_state(pointer, &event);
+                    if let Some(scroll_delta) = scroll_delta {
+                        record_smooth_scroll_motion(
+                            &mut state.recent_smooth_scroll_motions,
+                            SmoothScrollMotion {
+                                sourceid: event.sourceid,
+                                time: event.time,
+                                delta: scroll_delta,
+                            },
+                        );
+                    }
                     drop(state);
                     if let Some(scroll_delta) = scroll_delta {
                         window.handle_input(PlatformInput::Scroll(make_scroll_wheel_event(
@@ -1428,6 +1456,7 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 window.set_hovered(true);
                 let mut state = self.0.borrow_mut();
+                refresh_pointer_device_states_if_needed(&mut state);
                 state.mouse_focused_window = Some(event.event);
                 state.restore_cursor_after_hide();
             }
@@ -1436,6 +1465,7 @@ impl X11Client {
 
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+                state.recent_smooth_scroll_motions.clear();
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
                 let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
@@ -2478,11 +2508,23 @@ fn current_pointer_device_states(
                 let horizontal = scroll_data
                     .iter()
                     .find(|data| data.scroll_type == xinput::ScrollType::HORIZONTAL)
-                    .map(|data| scroll_data_to_axis_state(data, old_horizontal));
+                    .map(|data| {
+                        scroll_data_to_axis_state(
+                            data,
+                            old_horizontal,
+                            current_valuator_value(&info.classes, data.number),
+                        )
+                    });
                 let vertical = scroll_data
                     .iter()
                     .find(|data| data.scroll_type == xinput::ScrollType::VERTICAL)
-                    .map(|data| scroll_data_to_axis_state(data, old_vertical));
+                    .map(|data| {
+                        scroll_data_to_axis_state(
+                            data,
+                            old_vertical,
+                            current_valuator_value(&info.classes, data.number),
+                        )
+                    });
                 if horizontal.is_none() && vertical.is_none() {
                     None
                 } else {
@@ -2502,6 +2544,43 @@ fn current_pointer_device_states(
     Some(pointer_device_states)
 }
 
+/// Finds the current valuator sample paired with one scroll class on the same XI2 device.
+fn current_valuator_value(
+    classes: &[xinput::DeviceClass],
+    valuator_number: u16,
+) -> Option<xinput::Fp3232> {
+    classes
+        .iter()
+        .filter_map(|class| class.data.as_valuator())
+        .find(|valuator| valuator.number == valuator_number)
+        .map(|valuator| valuator.value)
+}
+
+/// Rebuilds invalid scroll baselines after focus or pointer re-entry while
+/// leaving valid event-stream baselines untouched.
+fn refresh_pointer_device_states_if_needed(state: &mut X11ClientState) {
+    if !pointer_device_states_need_refresh(&state.pointer_device_states) {
+        return;
+    }
+
+    if let Some(refreshed) =
+        current_pointer_device_states(&state.xcb_connection, &state.pointer_device_states)
+    {
+        state.pointer_device_states = refreshed;
+    }
+}
+
+fn pointer_device_states_need_refresh(
+    pointer_device_states: &BTreeMap<xinput::DeviceId, PointerDeviceState>,
+) -> bool {
+    pointer_device_states.is_empty()
+        || pointer_device_states.values().any(|device| {
+            [&device.horizontal, &device.vertical]
+                .into_iter()
+                .any(|axis| axis.valuator_number.is_some() && axis.scroll_value.is_none())
+        })
+}
+
 /// Returns true if the device is a pointer device. Does not include pointer device groups.
 fn is_pointer_device(type_: xinput::DeviceType) -> bool {
     type_ == xinput::DeviceType::SLAVE_POINTER
@@ -2510,12 +2589,47 @@ fn is_pointer_device(type_: xinput::DeviceType) -> bool {
 fn scroll_data_to_axis_state(
     data: &xinput::DeviceClassDataScroll,
     old_axis_state_with_valid_scroll_value: Option<&ScrollAxisState>,
+    queried_valuator_value: Option<xinput::Fp3232>,
 ) -> ScrollAxisState {
     ScrollAxisState {
         valuator_number: Some(data.number),
         multiplier: SCROLL_LINES / fp3232_bits(data.increment) as f32,
-        scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
+        scroll_value: old_axis_state_with_valid_scroll_value
+            .filter(|state| state.valuator_number == Some(data.number))
+            .and_then(|state| state.scroll_value)
+            .or_else(|| queried_valuator_value.map(fp3232_bits)),
     }
+}
+
+fn record_smooth_scroll_motion(
+    recent_motions: &mut VecDeque<SmoothScrollMotion>,
+    motion: SmoothScrollMotion,
+) {
+    if motion.delta.x == 0.0 && motion.delta.y == 0.0 {
+        return;
+    }
+    if recent_motions.len() == 64 {
+        recent_motions.pop_front();
+    }
+    recent_motions.push_back(motion);
+}
+
+fn should_dispatch_emulated_scroll(
+    direction: &ScrollDirection,
+    sourceid: xinput::DeviceId,
+    time: xproto::Timestamp,
+    recent_motions: &VecDeque<SmoothScrollMotion>,
+) -> bool {
+    !recent_motions.iter().any(|motion| {
+        motion.sourceid == sourceid
+            && motion.time == time
+            && match direction {
+                ScrollDirection::Up => motion.delta.y > 0.0,
+                ScrollDirection::Down => motion.delta.y < 0.0,
+                ScrollDirection::Left => motion.delta.x > 0.0,
+                ScrollDirection::Right => motion.delta.x < 0.0,
+            }
+    })
 }
 
 fn reset_all_pointer_device_scroll_positions(
@@ -2946,6 +3060,7 @@ mod tests {
                     },
                 },
                 None,
+                None,
             ),
         };
         let mut motion = |step: u32| {
@@ -2962,6 +3077,118 @@ mod tests {
             assert_eq!(motion(step), Some(-SCROLL_LINES / 8.0));
         }
         assert_eq!(motion(7), Some(SCROLL_LINES / 8.0));
+    }
+
+    #[test]
+    fn scroll_axis_query_seeds_only_missing_baseline() {
+        let scroll = xinput::DeviceClassDataScroll {
+            number: 9,
+            scroll_type: xinput::ScrollType::VERTICAL,
+            flags: xinput::ScrollFlags::default(),
+            increment: xinput::Fp3232 {
+                integral: 1,
+                frac: 0,
+            },
+        };
+        let queried = Some(xinput::Fp3232 {
+            integral: 37,
+            frac: 0,
+        });
+        let queried_bits = fp3232_bits(queried.unwrap());
+
+        let seeded = scroll_data_to_axis_state(&scroll, None, queried);
+        assert_eq!(seeded.scroll_value, Some(queried_bits));
+
+        let valid_old = ScrollAxisState {
+            valuator_number: Some(9),
+            multiplier: 1.0,
+            scroll_value: Some(14_i64 << 32),
+        };
+        let preserved = scroll_data_to_axis_state(&scroll, Some(&valid_old), queried);
+        assert_eq!(preserved.scroll_value, Some(14_i64 << 32));
+
+        let changed_axis = ScrollAxisState {
+            valuator_number: Some(2),
+            ..valid_old
+        };
+        let replaced = scroll_data_to_axis_state(&scroll, Some(&changed_axis), queried);
+        assert_eq!(replaced.scroll_value, Some(queried_bits));
+    }
+
+    #[test]
+    fn pointer_device_refresh_checks_only_missing_scroll_baselines() {
+        assert!(pointer_device_states_need_refresh(&BTreeMap::new()));
+
+        let mut complete = BTreeMap::new();
+        complete.insert(
+            1,
+            PointerDeviceState {
+                horizontal: ScrollAxisState {
+                    valuator_number: Some(2),
+                    multiplier: 1.0,
+                    scroll_value: Some(3_i64 << 32),
+                },
+                vertical: ScrollAxisState::default(),
+            },
+        );
+        assert!(!pointer_device_states_need_refresh(&complete));
+
+        complete.get_mut(&1).unwrap().horizontal.scroll_value = None;
+        assert!(pointer_device_states_need_refresh(&complete));
+    }
+
+    #[test]
+    fn emulated_scroll_falls_back_only_without_matching_smooth_motion() {
+        let mut recent = VecDeque::new();
+        assert!(should_dispatch_emulated_scroll(
+            &ScrollDirection::Down,
+            7,
+            100,
+            &recent,
+        ));
+
+        record_smooth_scroll_motion(
+            &mut recent,
+            SmoothScrollMotion {
+                sourceid: 7,
+                time: 100,
+                delta: Point::new(0.0, 0.0),
+            },
+        );
+        assert!(recent.is_empty());
+
+        record_smooth_scroll_motion(
+            &mut recent,
+            SmoothScrollMotion {
+                sourceid: 7,
+                time: 100,
+                delta: Point::new(0.0, -SCROLL_LINES),
+            },
+        );
+        assert!(!should_dispatch_emulated_scroll(
+            &ScrollDirection::Down,
+            7,
+            100,
+            &recent,
+        ));
+        assert!(should_dispatch_emulated_scroll(
+            &ScrollDirection::Up,
+            7,
+            100,
+            &recent,
+        ));
+        assert!(should_dispatch_emulated_scroll(
+            &ScrollDirection::Down,
+            8,
+            100,
+            &recent,
+        ));
+        assert!(should_dispatch_emulated_scroll(
+            &ScrollDirection::Down,
+            7,
+            101,
+            &recent,
+        ));
     }
 
     #[test]
