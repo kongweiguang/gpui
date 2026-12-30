@@ -20,7 +20,7 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Vector},
+    zeno::{Angle, Format, Transform, Vector},
 };
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
@@ -87,6 +87,9 @@ struct CosmicTextSystemState {
     /// `load_family` nor `instance_for_weight` loads a font twice. Loaded
     /// fonts outlive `add_fonts`, so this does too.
     loaded_font_ids_by_key: FxHashMap<LoadedFontKey, FontId>,
+    /// Caches synthetic italic font IDs keyed by their upright base `FontId` so
+    /// slanted glyphs stay isolated in glyph atlas caches.
+    synthetic_italic_ids: FxHashMap<FontId, FontId>,
     /// Caches `font_id_for_cosmic_id` by face and shaped weight.
     font_ids_by_cosmic_id: FxHashMap<(cosmic_text::fontdb::ID, u16), FontId>,
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
@@ -96,6 +99,7 @@ struct CosmicTextSystemState {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
+#[derive(Clone)]
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
@@ -121,6 +125,9 @@ struct LoadedFont {
     /// The variation coordinates `weight` is drawn with; none for a face
     /// without a weight axis.
     coords: Vec<swash::NormalizedCoord>,
+    /// The non-synthetic base entry this font derives from (itself for non-synthetic fonts).
+    base_id: FontId,
+    synthetic_italic: bool,
 }
 
 /// The normalized variation coordinates that draw `font` at `weight`.
@@ -248,6 +255,7 @@ impl CosmicTextSystem {
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
+            synthetic_italic_ids: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
@@ -269,6 +277,7 @@ impl CosmicTextSystem {
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
+            synthetic_italic_ids: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
@@ -370,7 +379,21 @@ impl PlatformTextSystem for CosmicTextSystem {
         let ix = find_best_match(font, &candidates, &state)?;
         let font_id = candidates[ix];
 
-        state.instance_for_weight(font_id, key, font.weight)
+        let selected = state.instance_for_weight(font_id, key, font.weight)?;
+        let selected_face = state
+            .font_system
+            .db()
+            .face(state.loaded_font(selected).font.id())
+            .context("font face not found in database")?;
+        let needs_italic = matches!(
+            font.style,
+            gpui::FontStyle::Italic | gpui::FontStyle::Oblique
+        ) && selected_face.style == Style::Normal;
+        Ok(if needs_italic {
+            state.synthetic_italic_id(selected)
+        } else {
+            selected
+        })
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -494,8 +517,24 @@ impl CosmicTextSystemState {
         &self.loaded_fonts[font_id.0]
     }
 
+    fn synthetic_italic_id(&mut self, font_id: FontId) -> FontId {
+        let base_id = self.loaded_font(font_id).base_id;
+        if let Some(&id) = self.synthetic_italic_ids.get(&base_id) {
+            return id;
+        }
+        let mut derived = self.loaded_font(base_id).clone();
+        derived.synthetic_italic = true;
+        let id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(derived);
+        self.synthetic_italic_ids.insert(base_id, id);
+        id
+    }
+
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_fonts.get(font_id.0)?;
+        // `load_family` and `instance_for_weight` refresh `user_fallback_chain` on the base entry
+        // when new fonts are added, so synthetic italic IDs read features and fallbacks from `base_id`.
+        let base_font = self.loaded_font(loaded_font.base_id);
         let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
             log::warn!("font face not found in database for font_id {:?}", font_id);
             return None;
@@ -508,11 +547,15 @@ impl CosmicTextSystemState {
         Some(FontMatchProperties {
             primary_family_name: first_family.0.clone().into(),
             stretch: face.stretch,
-            style: face.style,
+            style: if loaded_font.synthetic_italic {
+                Style::Italic
+            } else {
+                face.style
+            },
             weight: loaded_font.weight,
-            fallback_weight: loaded_font.requested_weight,
-            features: loaded_font.features.clone(),
-            fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
+            fallback_weight: base_font.requested_weight,
+            features: base_font.features.clone(),
+            fallback_chain: Arc::clone(&base_font.user_fallback_chain),
         })
     }
 
@@ -714,6 +757,8 @@ impl CosmicTextSystemState {
                 requested_weight: weight,
                 weight_axis,
                 coords,
+                base_id: font_id,
+                synthetic_italic: false,
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
         }
@@ -746,6 +791,7 @@ impl CosmicTextSystemState {
             requested_weight: loaded_requested_weight,
             weight_axis,
             coords,
+            ..
         } = self.loaded_font(font_id);
         let weight = weight_axis.map_or(*loaded_weight, |axis| axis.clamp(requested_weight));
         let requested_weight = if user_fallback_chain.is_empty() {
@@ -799,6 +845,8 @@ impl CosmicTextSystemState {
             requested_weight,
             weight_axis,
             coords,
+            base_id: instance_id,
+            synthetic_italic: false,
         });
         self.loaded_font_ids_by_key.insert(key, instance_id);
         Ok(instance_id)
@@ -992,6 +1040,12 @@ impl CosmicTextSystemState {
         };
 
         let mut renderer = Render::new(sources);
+        if loaded_font.synthetic_italic && !params.is_emoji {
+            renderer.transform(Some(Transform::skew(
+                Angle::from_degrees(14.0),
+                Angle::from_degrees(0.0),
+            )));
+        }
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
             renderer
@@ -1025,7 +1079,8 @@ impl CosmicTextSystemState {
             return Ok(font_id);
         }
         if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
-            loaded_font.font.id() == id
+            !loaded_font.synthetic_italic
+                && loaded_font.font.id() == id
                 && (loaded_font.weight_axis.is_none() || loaded_font.weight == weight)
         }) {
             self.font_ids_by_cosmic_id
@@ -1070,6 +1125,8 @@ impl CosmicTextSystemState {
                 requested_weight: weight,
                 weight_axis,
                 coords,
+                base_id: font_id,
+                synthetic_italic: false,
             });
             self.font_ids_by_cosmic_id.insert((id, asked.0), font_id);
 
@@ -1196,11 +1253,30 @@ impl CosmicTextSystemState {
             };
 
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            let want_italic = matches!(properties.style, Style::Italic | Style::Oblique);
+            let fallback_target_ids: SmallVec<[FontId; 4]> = properties
+                .fallback_chain
+                .iter()
+                .map(|(font_id, _)| {
+                    let face_is_normal = self
+                        .font_system
+                        .db()
+                        .face(self.loaded_font(*font_id).font.id())
+                        .is_some_and(|face| face.style == Style::Normal);
+                    if want_italic && face_is_normal {
+                        self.synthetic_italic_id(*font_id)
+                    } else {
+                        *font_id
+                    }
+                })
+                .collect();
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| {
+                .zip(fallback_target_ids)
+                .map(|((font_id, family_name), target_id)| {
                     self.fallback_attributes(&properties, *font_id, family_name)
+                        .metadata(target_id.0)
                 })
                 .collect();
 
@@ -1304,7 +1380,9 @@ impl CosmicTextSystemState {
         for glyph in &layout.glyphs {
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
-            if loaded_font.font.id() != glyph.font_id
+            let requested_synthetic_italic = loaded_font.synthetic_italic;
+            let same_face = loaded_font.font.id() == glyph.font_id;
+            if !same_face
                 || (loaded_font.weight_axis.is_some() && loaded_font.weight != glyph.font_weight)
             {
                 match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
@@ -1321,6 +1399,20 @@ impl CosmicTextSystemState {
                     }
                 }
             }
+            let is_color = loaded_font
+                .face_info
+                .is_color_glyph(GlyphId(glyph.glyph_id.into()));
+            let base_id = loaded_font.base_id;
+            let fake_italic = !is_color
+                && (glyph
+                    .cache_key_flags
+                    .contains(cosmic_text::CacheKeyFlags::FAKE_ITALIC)
+                    || (same_face && requested_synthetic_italic));
+            font_id = if fake_italic {
+                self.synthetic_italic_id(base_id)
+            } else {
+                base_id
+            };
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(
@@ -1328,9 +1420,7 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font
-                    .face_info
-                    .is_color_glyph(GlyphId(glyph.glyph_id.into())),
+                is_emoji: is_color,
             };
 
             if let Some(last_run) = runs
@@ -1814,7 +1904,10 @@ mod tests {
 
     const IBM_PLEX: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+    const IBM_PLEX_ITALIC: &[u8] =
+        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf");
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+    const TEST_COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
 
     #[test]
     fn generic_monospace_uses_an_available_monospace_family() -> Result<()> {
@@ -2120,12 +2213,307 @@ mod tests {
                 ..regular.clone()
             };
             let font_id = text_system.font_id(&requested)?;
-            assert_eq!(font_id, regular_id);
+            if style == gpui::FontStyle::Normal {
+                assert_eq!(font_id, regular_id);
+            } else {
+                assert_ne!(font_id, regular_id);
+            }
             assert_eq!(
                 text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::NORMAL, gpui::FontStyle::Normal)
             );
         }
+        Ok(())
+    }
+
+    fn rasterize_test_glyph(
+        system: &CosmicTextSystem,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        is_emoji: bool,
+    ) -> Result<(Bounds<DevicePixels>, Vec<u8>)> {
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: gpui::px(32.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = system.glyph_raster_bounds(&params)?;
+        let (_, image) = system.rasterize_glyph(&params, bounds)?;
+        Ok((bounds, image))
+    }
+
+    #[test]
+    fn synthetic_italic_survives_shaping_and_rasterization() -> Result<()> {
+        let system = text_system()?;
+        let normal = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let italic = system.font_id(&gpui::font("IBM Plex Sans").italic())?;
+        assert_ne!(
+            normal, italic,
+            "synthetic style requires a distinct cache key"
+        );
+
+        let layout = |id| {
+            system.layout_line(
+                "A",
+                gpui::px(32.0),
+                &[FontRun {
+                    len: 1,
+                    font_id: id,
+                }],
+            )
+        };
+        let upright = layout(normal);
+        let slanted = layout(italic);
+        assert_eq!(
+            upright.width, slanted.width,
+            "synthetic slant should not change advance width"
+        );
+        let upright_run = &upright.runs[0];
+        let slanted_run = &slanted.runs[0];
+        assert_eq!(upright_run.font_id, normal);
+        assert_eq!(slanted_run.font_id, italic);
+        let upright_image = rasterize_test_glyph(&system, normal, upright_run.glyphs[0].id, false)?;
+        let slanted_image = rasterize_test_glyph(&system, italic, slanted_run.glyphs[0].id, false)?;
+        assert_ne!(upright_image, slanted_image);
+        assert_eq!(
+            upright_image,
+            rasterize_test_glyph(&system, normal, upright_run.glyphs[0].id, false)?
+        );
+
+        let mut oblique_font = gpui::font("IBM Plex Sans");
+        oblique_font.style = gpui::FontStyle::Oblique;
+        let oblique = system.font_id(&oblique_font)?;
+        assert_eq!(oblique, italic);
+        assert_eq!(layout(oblique).runs[0].font_id, italic);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_glyph_keeps_synthesis_without_poisoning_upright_cache() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+        let normal = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let italic = system.font_id(&gpui::font("IBM Plex Sans").italic())?;
+        // U+2502 (BOX DRAWINGS LIGHT VERTICAL) is covered by Lilex but not IBM Plex Sans.
+        let text = "A\u{2502}";
+        let layout = |id| {
+            system.layout_line(
+                text,
+                gpui::px(32.0),
+                &[FontRun {
+                    len: text.len(),
+                    font_id: id,
+                }],
+            )
+        };
+        let slanted = layout(italic);
+        let upright = layout(normal);
+        assert_eq!(upright.width, slanted.width);
+        let fallback_glyph = |layout: &LineLayout| {
+            layout
+                .runs
+                .iter()
+                .find_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .find(|glyph| glyph.index == 1)
+                        .map(|glyph| (run.font_id, glyph.id))
+                })
+                .expect("fallback glyph should be shaped")
+        };
+        let (italic_fallback, italic_glyph) = fallback_glyph(&slanted);
+        let (normal_fallback, normal_glyph) = fallback_glyph(&upright);
+        assert_ne!(italic_glyph.0, 0);
+        assert_ne!(normal_glyph.0, 0);
+        assert_ne!(italic_fallback, normal_fallback);
+        assert_ne!(
+            rasterize_test_glyph(&system, italic_fallback, italic_glyph, false)?,
+            rasterize_test_glyph(&system, normal_fallback, normal_glyph, false)?
+        );
+        assert_eq!(
+            fallback_glyph(&layout(normal)),
+            (normal_fallback, normal_glyph)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newly_installed_italic_face_is_not_slanted_twice() -> Result<()> {
+        let system = Arc::new(CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"));
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let text_system = gpui::TextSystem::new(system.clone());
+        let requested = gpui::font("IBM Plex Sans").italic();
+        let synthetic = text_system.resolve_font(&requested);
+        assert_eq!(
+            system.font_weight_and_style(synthetic)?.1,
+            gpui::FontStyle::Normal
+        );
+
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX_ITALIC)])?;
+        let actual = text_system.resolve_font(&requested);
+        assert_ne!(synthetic, actual);
+        assert_eq!(
+            system.font_weight_and_style(actual)?.1,
+            gpui::FontStyle::Italic
+        );
+        assert!(!system.0.read().loaded_font(actual).synthetic_italic);
+
+        let shaped = system.layout_line(
+            "A",
+            gpui::px(32.0),
+            &[FontRun {
+                len: 1,
+                font_id: actual,
+            }],
+        );
+        assert_eq!(shaped.runs[0].font_id, actual);
+
+        let other = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        other.add_fonts(vec![Cow::Borrowed(IBM_PLEX_ITALIC)])?;
+        let plain_face = other.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph = system
+            .glyph_for_char(actual, 'A')
+            .expect("IBM Plex Sans Italic A glyph");
+        let other_glyph = other
+            .glyph_for_char(plain_face, 'A')
+            .expect("IBM Plex Sans Italic A glyph");
+        assert_eq!(
+            rasterize_test_glyph(&system, actual, glyph, false)?,
+            rasterize_test_glyph(&other, plain_face, other_glyph, false)?
+        );
+        let synthetic_glyph = system
+            .glyph_for_char(synthetic, 'A')
+            .expect("IBM Plex Sans Regular A glyph");
+        assert_ne!(
+            rasterize_test_glyph(&system, synthetic, synthetic_glyph, false)?,
+            rasterize_test_glyph(&system, actual, glyph, false)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn color_glyphs_are_not_synthetically_slanted() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(TEST_COLOR_FONT)])?;
+        let upright_color = system.font_id(&gpui::font("GpuiTestColor"))?;
+        let italic_color = system.font_id(&gpui::font("GpuiTestColor").italic())?;
+        let upright_lilex = system.font_id(&gpui::font("Lilex"))?;
+        let italic_lilex = system.font_id(&gpui::font("Lilex").italic())?;
+
+        let upright_layout = system.layout_line(
+            "A",
+            gpui::px(32.0),
+            &[FontRun {
+                len: 1,
+                font_id: upright_color,
+            }],
+        );
+        let italic_layout = system.layout_line(
+            "A",
+            gpui::px(32.0),
+            &[FontRun {
+                len: 1,
+                font_id: italic_color,
+            }],
+        );
+        assert_eq!(upright_layout.runs[0].font_id, upright_color);
+        assert_eq!(
+            italic_layout.runs[0].font_id, upright_color,
+            "color glyphs should stay on the upright base font id"
+        );
+        let glyph = &italic_layout.runs[0].glyphs[0];
+        assert!(glyph.is_emoji);
+        assert_eq!(
+            rasterize_test_glyph(&system, upright_color, glyph.id, true)?,
+            rasterize_test_glyph(&system, italic_color, glyph.id, true)?
+        );
+
+        // Monochrome fallback glyphs from the same italic run still synthesize italics.
+        let mixed = system.layout_line(
+            "Ax",
+            gpui::px(32.0),
+            &[FontRun {
+                len: 2,
+                font_id: italic_color,
+            }],
+        );
+        let (fallback_font_id, fallback_glyph) = mixed
+            .runs
+            .iter()
+            .find_map(|run| {
+                run.glyphs
+                    .iter()
+                    .find(|glyph| glyph.index == 1)
+                    .map(|glyph| (run.font_id, glyph))
+            })
+            .expect("monochrome fallback glyph should be shaped");
+        assert!(!fallback_glyph.is_emoji);
+        assert_eq!(fallback_font_id, italic_lilex);
+        assert_ne!(
+            rasterize_test_glyph(&system, fallback_font_id, fallback_glyph.id, false)?,
+            rasterize_test_glyph(&system, upright_lilex, fallback_glyph.id, false)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_font_refreshes_user_fallback_chain_after_install() -> Result<()> {
+        let system = Arc::new(CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"));
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let text_system = gpui::TextSystem::new(system.clone());
+        let mut request = gpui::font("IBM Plex Sans").italic();
+        request.fallbacks = Some(FontFallbacks::from_fonts(vec!["Lilex".into()]));
+
+        let old_id = text_system.resolve_font(&request);
+        assert!(
+            system
+                .0
+                .read()
+                .font_match_properties(old_id)
+                .expect("synthetic font properties")
+                .fallback_chain
+                .is_empty()
+        );
+
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let refreshed = text_system.resolve_font(&request);
+        assert_eq!(old_id, refreshed, "existing glyph caches retain stable ids");
+
+        {
+            let state = system.0.read();
+            assert!(
+                state.loaded_font(refreshed).user_fallback_chain.is_empty(),
+                "synthetic entry relies on base_id for refreshed fallbacks"
+            );
+            let properties = state
+                .font_match_properties(refreshed)
+                .expect("refreshed synthetic font properties");
+            assert_eq!(properties.fallback_chain.len(), 1);
+            assert_eq!(properties.fallback_chain[0].1.as_ref(), "Lilex");
+        }
+
+        // U+2502 is covered by Lilex but not IBM Plex Sans.
+        let text = "A\u{2502}";
+        let layout = system.layout_line(
+            text,
+            gpui::px(32.0),
+            &[FontRun {
+                len: text.len(),
+                font_id: refreshed,
+            }],
+        );
+        let fallback = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.index == 1))
+            .expect("fallback glyph");
+        let desired = system.font_id(&gpui::font("Lilex").italic())?;
+        assert_eq!(fallback.font_id, desired);
         Ok(())
     }
 
