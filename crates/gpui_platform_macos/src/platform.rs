@@ -46,6 +46,7 @@ use parking_lot::Mutex;
 use semver::Version;
 use std::{
     cell::Cell,
+    collections::VecDeque,
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
@@ -227,6 +228,44 @@ impl MenuActions {
     }
 }
 
+/// Buffers `application:openURLs:` batches until a callback is registered and
+/// serializes reentrant deliveries without holding the platform mutex.
+#[derive(Default)]
+struct OpenUrlEventQueue {
+    pending: VecDeque<Vec<String>>,
+    dispatching: bool,
+}
+
+impl OpenUrlEventQueue {
+    fn enqueue(&mut self, urls: Vec<String>) {
+        self.pending.push_back(urls);
+    }
+
+    fn begin_dispatch(&mut self) -> Option<Vec<String>> {
+        if self.dispatching {
+            return None;
+        }
+        let urls = self.pending.pop_front()?;
+        self.dispatching = true;
+        Some(urls)
+    }
+
+    fn next_batch(&mut self) -> Option<Vec<String>> {
+        debug_assert!(self.dispatching);
+        match self.pending.pop_front() {
+            Some(urls) => Some(urls),
+            None => {
+                self.dispatching = false;
+                None
+            }
+        }
+    }
+
+    fn abort_dispatch(&mut self) {
+        self.dispatching = false;
+    }
+}
+
 pub(crate) struct MacPlatformState {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -253,6 +292,7 @@ pub(crate) struct MacPlatformState {
     /// Each menu item's action and whether the item is disabled, indexed by surface and tag.
     menu_actions: MenuActions,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
+    open_url_events: OpenUrlEventQueue,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
@@ -319,6 +359,7 @@ impl MacPlatform {
             will_open_menu: None,
             menu_actions: Default::default(),
             open_urls: None,
+            open_url_events: Default::default(),
             finish_launching: None,
             dock_menu: None,
             on_keyboard_layout_change: None,
@@ -489,6 +530,60 @@ impl MacPlatform {
 
                     item
                 }
+            }
+        }
+    }
+
+    fn drain_open_urls(&self) {
+        let Some((mut callback, mut urls)) = ({
+            let mut state = self.0.lock();
+            if state.open_urls.is_none() {
+                None
+            } else if let Some(urls) = state.open_url_events.begin_dispatch() {
+                state.open_urls.take().map(|callback| (callback, urls))
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+
+        struct DispatchGuard<'a> {
+            platform: &'a MacPlatform,
+            active: bool,
+        }
+
+        impl Drop for DispatchGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.platform.0.lock().open_url_events.abort_dispatch();
+                }
+            }
+        }
+
+        let mut guard = DispatchGuard {
+            platform: self,
+            active: true,
+        };
+
+        loop {
+            callback(urls);
+
+            let mut state = self.0.lock();
+            let old_callback = state
+                .open_urls
+                .take()
+                .map(|replacement| std::mem::replace(&mut callback, replacement));
+            if let Some(next_urls) = state.open_url_events.next_batch() {
+                drop(state);
+                drop(old_callback);
+                urls = next_urls;
+            } else {
+                state.open_urls.get_or_insert(callback);
+                guard.active = false;
+                drop(state);
+                drop(old_callback);
+                return;
             }
         }
     }
@@ -895,7 +990,9 @@ impl Platform for MacPlatform {
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.0.lock().open_urls = Some(callback);
+        let old_callback = self.0.lock().open_urls.replace(callback);
+        drop(old_callback);
+        self.drain_open_urls();
     }
 
     fn prompt_for_paths(
@@ -1582,12 +1679,8 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
             .collect::<Vec<_>>()
     };
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.open_urls.take() {
-        drop(lock);
-        callback(urls);
-        platform.0.lock().open_urls.get_or_insert(callback);
-    }
+    platform.0.lock().open_url_events.enqueue(urls);
+    platform.drain_open_urls();
 }
 
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
@@ -1807,5 +1900,73 @@ mod menu_action_tests {
         assert!(actions.get(9).is_none());
         assert!(actions.get(DOCK_TAG_BASE).is_none());
         assert!(actions.get(-1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod open_url_event_tests {
+    use super::OpenUrlEventQueue;
+
+    #[test]
+    fn early_url_batches_are_drained_in_order_once() {
+        let mut queue = OpenUrlEventQueue::default();
+        queue.enqueue(vec!["gpui://first".to_string()]);
+        queue.enqueue(vec![
+            "gpui://second".to_string(),
+            "gpui://third".to_string(),
+        ]);
+
+        assert_eq!(
+            queue.begin_dispatch(),
+            Some(vec!["gpui://first".to_string()])
+        );
+        assert_eq!(
+            queue.next_batch(),
+            Some(vec![
+                "gpui://second".to_string(),
+                "gpui://third".to_string(),
+            ])
+        );
+        assert_eq!(queue.next_batch(), None);
+        assert_eq!(queue.begin_dispatch(), None);
+    }
+
+    #[test]
+    fn reentrant_url_batches_follow_the_existing_queue() {
+        let mut queue = OpenUrlEventQueue::default();
+        queue.enqueue(vec!["gpui://first".to_string()]);
+        queue.enqueue(vec!["gpui://second".to_string()]);
+
+        assert_eq!(
+            queue.begin_dispatch(),
+            Some(vec!["gpui://first".to_string()])
+        );
+        queue.enqueue(vec!["gpui://reentrant".to_string()]);
+
+        assert_eq!(queue.begin_dispatch(), None);
+        assert_eq!(queue.next_batch(), Some(vec!["gpui://second".to_string()]));
+        assert_eq!(
+            queue.next_batch(),
+            Some(vec!["gpui://reentrant".to_string()])
+        );
+        assert_eq!(queue.next_batch(), None);
+    }
+
+    #[test]
+    fn abort_dispatch_releases_queue_for_later_delivery() {
+        let mut queue = OpenUrlEventQueue::default();
+        queue.enqueue(vec!["gpui://first".to_string()]);
+        queue.enqueue(vec!["gpui://second".to_string()]);
+
+        assert_eq!(
+            queue.begin_dispatch(),
+            Some(vec!["gpui://first".to_string()])
+        );
+        queue.abort_dispatch();
+        assert_eq!(
+            queue.begin_dispatch(),
+            Some(vec!["gpui://second".to_string()])
+        );
+        assert_eq!(queue.next_batch(), None);
     }
 }
