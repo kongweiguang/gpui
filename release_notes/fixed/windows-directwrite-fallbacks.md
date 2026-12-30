@@ -1,0 +1,1 @@
+gpui_platform_windows: Resolve localized and `.SystemUIFont` fallback family names in DirectWrite, segment mixed-fallback runs during line layout, and invalidate cached font resolutions in `add_fonts`.
