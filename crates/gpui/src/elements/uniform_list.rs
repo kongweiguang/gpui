@@ -366,14 +366,15 @@ impl Element for UniformList {
             .scroll_handle
             .as_ref()
             .is_some_and(UniformListScrollHandle::y_flipped);
+        let visible_height = (bounds.size.height - border.top - padding.top).max(Pixels::ZERO);
         let children = UniformChildBounds::new(
             Bounds::new(
                 padded_bounds.origin,
                 size(content_width, longest_item_size.height),
             ),
             self.item_count,
-            padding.top,
-            padded_bounds.size.height,
+            border.top + padding.top,
+            visible_height,
             y_flipped,
         );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
@@ -782,7 +783,70 @@ mod test {
         assert_eq!(base.logical_scroll_top(), (1, px(-16.)));
         assert_eq!(base.logical_scroll_bottom(), (6, px(4.)));
         base.set_offset(point(px(0.), px(-36.)));
-        assert_eq!(base.logical_scroll_bottom(), (5, px(-6.)));
+        assert_eq!(base.logical_scroll_bottom(), (6, px(14.)));
+        base.set_offset(point(px(0.), px(-30.)));
+        assert_eq!(base.logical_scroll_bottom(), (5, px(0.)));
+    }
+
+    #[gpui::test]
+    fn bottom_padding_does_not_cull_visible_rows_mid_list(cx: &mut TestAppContext) {
+        struct BottomPaddedList {
+            handle: UniformListScrollHandle,
+            rows: Rc<RefCell<Vec<(usize, Pixels)>>>,
+        }
+
+        impl Render for BottomPaddedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                uniform_list("padded-bottom", 10, move |range, _, _| {
+                    range
+                        .map(|ix| {
+                            let rows = rows.clone();
+                            canvas(
+                                move |bounds, _, _| {
+                                    rows.borrow_mut().push((ix, bounds.origin.y));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .h(px(20.))
+                            .w_full()
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.handle)
+                .pb(px(60.))
+                .size_full()
+            }
+        }
+
+        let mut cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let base = handle.0.borrow().base_handle.clone();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+
+        let draw = |cx: &mut VisualTestContext| {
+            rows.borrow_mut().clear();
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| BottomPaddedList {
+                    handle: handle.clone(),
+                    rows: rows.clone(),
+                })
+                .into_any_element()
+            });
+            rows.borrow().clone()
+        };
+
+        // Mid-list, all 5 rows covering the 100px viewport must render rather than being
+        // culled by the 60px bottom padding.
+        let initial = draw(&mut cx);
+        let rendered_indices: Vec<usize> = initial.iter().map(|(ix, _)| *ix).collect();
+        assert_eq!(rendered_indices, vec![0, 1, 2, 3, 4]);
+
+        // Bottom padding still provides 60px of trailing clearance at the end of the list.
+        assert_eq!(base.max_offset().y, px(160.));
+        handle.scroll_to_bottom();
+        let at_bottom = draw(&mut cx);
+        assert_eq!(at_bottom.last().copied(), Some((9, px(20.))));
     }
 
     #[gpui::test]
