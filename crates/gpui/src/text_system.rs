@@ -425,7 +425,8 @@ impl TextSystem {
                 font("Cantarell"),    // Gnome
                 font("Noto Sans"),    // KDE
                 font("DejaVu Sans"),
-                font("Arial"), // macOS, Windows
+                font("Liberation Sans"), // Common Linux fallback
+                font("Arial"),           // macOS, Windows
             ],
             font_generation: Arc::default(),
             missing_glyph_reporter: Arc::new(MissingGlyphReporter {
@@ -766,7 +767,43 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let user_fallbacks = font
+                    .fallbacks
+                    .as_ref()
+                    .map(FontFallbacks::fallback_list)
+                    .unwrap_or(&[]);
+                let font_id = user_fallbacks
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ix, family)| {
+                        let tail = &user_fallbacks[ix + 1..];
+                        let fallbacks =
+                            (!tail.is_empty()).then(|| FontFallbacks::from_fonts(tail.to_vec()));
+                        lookup_font(&Font {
+                            family: family.clone().into(),
+                            fallbacks,
+                            ..font.clone()
+                        })
+                    })
+                    .or_else(|| {
+                        self.fallback_font_stack.iter().find_map(|fallback| {
+                            lookup_font(&Font {
+                                family: fallback.family.clone(),
+                                ..font.clone()
+                            })
+                        })
+                    })
+                    .or_else(|| {
+                        self.platform_text_system
+                            .all_font_names()
+                            .into_iter()
+                            .find_map(|family| {
+                                lookup_font(&Font {
+                                    family: family.into(),
+                                    ..font.clone()
+                                })
+                            })
+                    });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1591,16 +1628,156 @@ pub(crate) mod font_resolution_tests {
             let mut font_ids = text_system.fonts.write();
             font_ids.insert(requested.clone(), missing.clone());
             for fallback in &text_system.fallback_font_stack {
-                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(
+                    Font {
+                        family: fallback.family.clone(),
+                        ..requested.clone()
+                    },
+                    missing.clone(),
+                );
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            font_ids.insert(
+                Font {
+                    family: "Arial".into(),
+                    ..requested.clone()
+                },
+                CachedFont::Direct(FontId(42)),
+            );
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        assert_eq!(
+            text_system.get_font_for_id(FontId(42)),
+            Some(Font {
+                family: "Arial".into(),
+                ..requested.clone()
+            })
+        );
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    struct FallbackProbe {
+        family: &'static str,
+        lookups: Mutex<Vec<Font>>,
+        noop: NoopTextSystem,
+    }
+
+    impl PlatformTextSystem for FallbackProbe {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.noop.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            vec![self.family.into()]
+        }
+
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            self.lookups.lock().push(descriptor.clone());
+            if descriptor.family.as_ref() == self.family {
+                Ok(FontId(42))
+            } else {
+                anyhow::bail!("missing font")
+            }
+        }
+
+        fn font_metrics(&self, id: FontId) -> FontMetrics {
+            self.noop.font_metrics(id)
+        }
+
+        fn typographic_bounds(&self, id: FontId, glyph: GlyphId) -> Result<Bounds<f32>> {
+            self.noop.typographic_bounds(id, glyph)
+        }
+
+        fn advance(&self, id: FontId, glyph: GlyphId) -> Result<Size<f32>> {
+            self.noop.advance(id, glyph)
+        }
+
+        fn glyph_for_char(&self, id: FontId, ch: char) -> Option<GlyphId> {
+            self.noop.glyph_for_char(id, ch)
+        }
+
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.noop.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.noop.rasterize_glyph(params, bounds)
+        }
+
+        fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.noop.layout_line(text, size, runs)
+        }
+
+        fn recommended_rendering_mode(&self, id: FontId, size: Pixels) -> TextRenderingMode {
+            self.noop.recommended_rendering_mode(id, size)
+        }
+    }
+
+    #[test]
+    fn fallback_preserves_requested_font_attributes() {
+        for family in ["Arial", "Unlisted System Font"] {
+            let platform = Arc::new(FallbackProbe {
+                family,
+                lookups: Mutex::new(Vec::new()),
+                noop: NoopTextSystem::new(),
+            });
+            let text_system = TextSystem::new(platform.clone());
+            let mut requested = font("Missing Font").bold().italic();
+            requested.features = FontFeatures::disable_ligatures();
+            requested.fallbacks = Some(FontFallbacks::from_fonts(vec!["Extra".to_string()]));
+
+            assert_eq!(text_system.resolve_font(&requested), FontId(42));
+
+            let lookups = platform.lookups.lock();
+            let selected = lookups
+                .iter()
+                .find(|candidate| candidate.family.as_ref() == family)
+                .expect("expected fallback family to be queried");
+            assert_eq!(selected.weight, requested.weight);
+            assert_eq!(selected.style, requested.style);
+            assert_eq!(selected.features, requested.features);
+            assert_eq!(selected.fallbacks, requested.fallbacks);
+        }
+    }
+
+    #[test]
+    fn missing_primary_promotes_user_fallback_and_preserves_tail() {
+        let platform = Arc::new(FallbackProbe {
+            family: "User Fallback",
+            lookups: Mutex::new(Vec::new()),
+            noop: NoopTextSystem::new(),
+        });
+        let text_system = TextSystem::new(platform.clone());
+        let mut requested = font("Missing Font").bold().italic();
+        requested.features = FontFeatures::disable_ligatures();
+        requested.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "User Fallback".to_string(),
+            "Second Fallback".to_string(),
+            "Third Fallback".to_string(),
+        ]));
+
+        assert_eq!(text_system.resolve_font(&requested), FontId(42));
+
+        let lookups = platform.lookups.lock();
+        assert_eq!(lookups.len(), 2);
+        assert_eq!(lookups[0].family.as_ref(), "Missing Font");
+        assert_eq!(lookups[1].family.as_ref(), "User Fallback");
+        assert_eq!(lookups[1].weight, requested.weight);
+        assert_eq!(lookups[1].style, requested.style);
+        assert_eq!(lookups[1].features, requested.features);
+        assert_eq!(
+            lookups[1].fallbacks,
+            Some(FontFallbacks::from_fonts(vec![
+                "Second Fallback".to_string(),
+                "Third Fallback".to_string(),
+            ]))
+        );
     }
 
     pub(crate) struct CountingTextSystem {
