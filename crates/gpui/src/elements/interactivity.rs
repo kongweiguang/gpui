@@ -426,16 +426,16 @@ impl Interactivity {
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
     ///
-    /// Uses [`Hitbox::should_handle_scroll`] (matching [`Self::on_scroll`]) so pinch gestures
-    /// continue to fire after keyboard input without requiring a pointer move, while still
-    /// respecting [`HitboxBehavior::BlockMouse`] (`.occlude()`).
+    /// Keyboard input suppresses hover until the pointer moves, but doesn't suppress this callback.
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                     }
                 },
@@ -4605,6 +4605,14 @@ mod tests {
                             .size(px(50.))
                             .occlude(),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(50.))
+                            .size(px(50.))
+                            .block_mouse_except_scroll(),
+                    )
             }
         }
 
@@ -4635,6 +4643,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(pinch_at(point(px(20.), px(20.)), 0.25), cx);
             window.dispatch_event(pinch_at(point(px(75.), px(20.)), 0.5), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(75.)), 0.75), cx);
         })
         .unwrap();
 
